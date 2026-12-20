@@ -761,6 +761,7 @@ func getLocalBackend(ctx context.Context, logf logger.Logf, logID logid.PublicID
 	sys.Set(store)
 
 	if w, ok := sys.Tun.GetOK(); ok {
+		attachProcessBypass(ctx, logf, sys, onlyNetstack)
 		w.Start()
 	}
 

@@ -161,6 +161,10 @@ type Wrapper struct {
 	PostFilterPacketInboundFromWireGuardAppConnector syncs.AtomicValue[FilterFunc]
 	// PostFilterPacketInboundFromWireGuard is the inbound filter function that runs after the main filter.
 	PostFilterPacketInboundFromWireGuard GROFilterFunc
+	// PreFilterPacketOutboundToWireGuardBypassIntercept is an optional filter function
+	// that runs before netstack/engine interceptors for packets leaving the host,
+	// enabling process-based split-tunnel bypass (e.g. mihomo-style routing on Windows).
+	PreFilterPacketOutboundToWireGuardBypassIntercept FilterFunc
 	// PreFilterPacketOutboundToWireGuardNetstackIntercept is a filter function that runs before the main filter
 	// for packets from the local system. This filter is populated by netstack to hook
 	// packets that should be handled by netstack. If set, this filter runs before
@@ -781,6 +785,11 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 		return filter.DropSilently, gro
 	}
 
+	if t.PreFilterPacketOutboundToWireGuardBypassIntercept != nil {
+		if res := t.PreFilterPacketOutboundToWireGuardBypassIntercept(p, t); res.IsDrop() {
+			return res, gro
+		}
+	}
 	if t.PreFilterPacketOutboundToWireGuardNetstackIntercept != nil {
 		var res filter.Response
 		res, gro = t.PreFilterPacketOutboundToWireGuardNetstackIntercept(p, t, gro)
