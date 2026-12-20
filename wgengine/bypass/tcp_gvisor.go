@@ -71,7 +71,7 @@ func newTCPBypassStack(parentCtx context.Context, logf logger.Logf, tundev *tstu
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{Min: minBuf, Default: defBuf, Max: maxBuf})
 
 	mtu := uint32(tstun.DefaultTUNMTU())
-	ep := channel.New(2048, mtu, "")
+	ep := channel.New(4096, mtu, "")
 	if err := s.CreateNIC(bypassNICID, ep); err != nil {
 		cancel()
 		s.Close()
@@ -106,7 +106,7 @@ func newTCPBypassStack(parentCtx context.Context, logf logger.Logf, tundev *tstu
 		linkEP:  ep,
 	}
 
-	fwd := tcp.NewForwarder(s, defBuf, 2048, tb.handleTCPForwarderRequest)
+	fwd := tcp.NewForwarder(s, defBuf, 4096, tb.handleTCPForwarderRequest)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
 
 	tb.wg.Add(1)

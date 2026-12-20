@@ -8,6 +8,8 @@ package bypass
 import (
 	"encoding/binary"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -33,8 +35,58 @@ func TestRuleMatching(t *testing.T) {
 	if !rs.MatchDomain("uu.163.com.") {
 		t.Fatalf("expected trailing-dot uu.163.com. to match")
 	}
+	if !rs.MatchDomain("www.gov.cn") {
+		t.Fatalf("expected .cn domain to match")
+	}
 	if rs.MatchDomain("google.com") {
 		t.Fatalf("did not expect google.com to match")
+	}
+	if !rs.MatchCIDR(netip.MustParseAddr("192.168.1.1")) {
+		t.Fatalf("expected RFC1918 192.168.1.1 to match CIDR")
+	}
+	if rs.MatchCIDR(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatalf("did not expect 8.8.8.8 to match default LAN CIDRs")
+	}
+}
+
+func TestExternalCIDRAndDomainFiles(t *testing.T) {
+	dir := t.TempDir()
+	cidrFile := filepath.Join(dir, "cn-cidrs.txt")
+	domFile := filepath.Join(dir, "cn-domains.txt")
+
+	if err := os.WriteFile(cidrFile, []byte("# comment\n39.182.0.0/16\n240e::/18\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(domFile, []byte("bilibili.com\nfull:ntp.aliyun.com\nregexp:^.+\\.mihayo\\.akamaized\\.net$\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rules := "CIDR-FILE," + cidrFile + "\nDOMAIN-FILE," + domFile + "\n"
+	rs := parseRules(rules, t.Logf)
+
+	if !rs.MatchCIDR(netip.MustParseAddr("39.182.10.142")) {
+		t.Fatalf("expected 39.182.10.142 to match CIDR-FILE")
+	}
+	if !rs.MatchCIDR(netip.MustParseAddr("240e:1234::1")) {
+		t.Fatalf("expected IPv6 240e:1234::1 to match CIDR-FILE")
+	}
+	if rs.MatchCIDR(netip.MustParseAddr("35.206.195.210")) {
+		t.Fatalf("did not expect 35.206.195.210 to match CN CIDR-FILE")
+	}
+	if !rs.MatchDomain("www.bilibili.com") {
+		t.Fatalf("expected www.bilibili.com to match DOMAIN-FILE suffix")
+	}
+	if !rs.MatchDomain("ntp.aliyun.com") {
+		t.Fatalf("expected ntp.aliyun.com to match full: rule")
+	}
+	if rs.MatchDomain("sub.ntp.aliyun.com") {
+		t.Fatalf("did not expect sub.ntp.aliyun.com to match full: rule")
+	}
+	if !rs.MatchDomain("cdn.mihayo.akamaized.net") {
+		t.Fatalf("expected regex rule to match")
+	}
+	if rs.MatchDomain("youtube.com") {
+		t.Fatalf("did not expect youtube.com to match")
 	}
 }
 
@@ -91,7 +143,6 @@ func TestFragmentIPv4Packet(t *testing.T) {
 	if flags1&0x2000 != 0 || (flags1&0x1fff)*8 != 1256 {
 		t.Fatalf("unexpected frag1 flags/offset: 0x%04x", flags1)
 	}
-	// Verify checksums validate to 0
 	for i, f := range frags {
 		if c := ipv4HeaderChecksum(f[:20]); c != 0 {
 			t.Fatalf("frag %d invalid ipv4 checksum residual: 0x%04x", i, c)

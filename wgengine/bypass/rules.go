@@ -13,23 +13,31 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gaissmai/bart"
 	"tailscale.com/types/logger"
 )
 
-const defaultRulesFileWindows = `C:\ProgramData\Tailscale\bypass-rules.txt`
+const (
+	defaultRulesFileWindows     = `C:\ProgramData\Tailscale\bypass-rules.txt`
+	defaultCNCIDRsFileWindows   = `C:\ProgramData\Tailscale\cn-cidrs.txt`
+	defaultCNDomainsFileWindows = `C:\ProgramData\Tailscale\cn-domains.txt`
+)
 
-const defaultRulesContent = `# Tailscale process-based split-tunnel bypass rules (mihomo-style).
-# Changes are automatically reloaded every few seconds without restarting Tailscale.
+const defaultRulesContent = `# Tailscale split-tunnel bypass rules (mihomo-style).
+# Changes to this file or referenced CIDR-FILE / DOMAIN-FILE are reloaded automatically.
 #
 # Supported rules (case-insensitive):
 #   PROCESS-PATH,<path-prefix>   Bypass all executables under a directory or matching path prefix
 #   PROCESS-NAME,<exe-name>      Bypass a specific executable name
 #   PROCESS-NAME-REGEX,<regex>   Bypass executable names matching regex
-#   DOMAIN-SUFFIX,<domain>       Resolve matching domains via direct domestic DNS (handles Windows Dnscache/svchost)
+#   DOMAIN,<exact-domain>        Resolve exact domain via direct domestic DNS
+#   DOMAIN-SUFFIX,<domain>       Resolve matching domain suffix via direct domestic DNS
+#   DOMAIN-FILE,<file-path>      Load bulk domain list (v2ray direct-list.txt / plain domains)
 #   CIDR,<ip/prefix>             Bypass traffic to a specific destination CIDR
-#   DNS,<ip:port>                Upstream DNS for bypassed processes (default: 223.5.5.5:53, 119.29.29.29:53)
-#
-# NetEase UU Remote (GameViewer)
+#   CIDR-FILE,<file-path>        Load bulk IPv4/IPv6 CIDR list (e.g. China geoip cn.list)
+#   DNS,<ip:port>                Upstream DNS for bypassed traffic (default: 223.5.5.5:53, 119.29.29.29:53)
+
+# --- NetEase UU Remote (GameViewer) ---
 PROCESS-PATH,C:\Program Files\Netease\GameViewer\
 PROCESS-NAME,GameViewer.exe
 PROCESS-NAME,GameViewerService.exe
@@ -39,7 +47,18 @@ PROCESS-NAME,GameViewerLauncher.exe
 PROCESS-NAME,uuyc-cli.exe
 PROCESS-NAME,uuyc-mux.exe
 
-# NetEase / UU Remote domains (resolved via direct DNS even when queried by Windows Dnscache)
+# --- Private / LAN subnets (covers non-directly-connected routers, modems, VLANs) ---
+CIDR,10.0.0.0/8
+CIDR,172.16.0.0/12
+CIDR,192.168.0.0/16
+CIDR,169.254.0.0/16
+CIDR,fc00::/7
+CIDR,fe80::/10
+
+# --- China Mainland IP & Domain bypass (direct domestic traffic, overseas stays on Exit Node) ---
+CIDR-FILE,C:\ProgramData\Tailscale\cn-cidrs.txt
+DOMAIN-FILE,C:\ProgramData\Tailscale\cn-domains.txt
+DOMAIN-SUFFIX,cn
 DOMAIN-SUFFIX,uu.163.com
 DOMAIN-SUFFIX,gameviewer.163.com
 DOMAIN-SUFFIX,netease.com
@@ -47,35 +66,46 @@ DOMAIN-SUFFIX,163.com
 DOMAIN-SUFFIX,126.net
 DOMAIN-SUFFIX,nie.netease.com
 
-# Upstream direct DNS for bypassed apps (resolves domestic CDN / nearest relay)
+# --- Direct domestic upstream DNS ---
 DNS,223.5.5.5:53
 DNS,119.29.29.29:53
 `
 
-// RuleSet holds compiled mihomo-style bypass rules.
+// RuleSet holds compiled mihomo-style bypass rules using O(1)-class lookup structures.
 type RuleSet struct {
 	processNames      map[string]struct{}
 	processPathPrefix []string
 	processRegex      []*regexp.Regexp
-	domainSuffixes    []string
-	cidrs             []netip.Prefix
-	dnsServers        []netip.AddrPort
+
+	domainFullSet   map[string]struct{}
+	domainSuffixSet map[string]struct{}
+	domainRegex     []*regexp.Regexp
+
+	cidrTable *bart.Table[struct{}]
+	cidrCount int
+
+	dnsServers []netip.AddrPort
+
+	// External files referenced by CIDR-FILE / DOMAIN-FILE for hot-reload tracking.
+	watchedFiles map[string]fileStamp
 }
 
-func (rs *RuleSet) MatchDomain(name string) bool {
-	if rs == nil || len(rs.domainSuffixes) == 0 {
-		return false
+type fileStamp struct {
+	exists  bool
+	modTime time.Time
+	size    int64
+}
+
+func statStamp(path string) fileStamp {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
 	}
-	name = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
-	if name == "" {
-		return false
+	return fileStamp{
+		exists:  true,
+		modTime: fi.ModTime(),
+		size:    fi.Size(),
 	}
-	for _, suf := range rs.domainSuffixes {
-		if name == suf || strings.HasSuffix(name, "."+suf) {
-			return true
-		}
-	}
-	return false
 }
 
 func (rs *RuleSet) MatchProcess(fullPath, baseName string) bool {
@@ -104,16 +134,46 @@ func (rs *RuleSet) MatchProcess(fullPath, baseName string) bool {
 	return false
 }
 
-func (rs *RuleSet) MatchCIDR(dst netip.Addr) bool {
-	if rs == nil || !dst.IsValid() {
+// MatchDomain checks exact domains, O(labels) domain suffixes, and optional regexes.
+func (rs *RuleSet) MatchDomain(name string) bool {
+	if rs == nil {
 		return false
 	}
-	for _, p := range rs.cidrs {
-		if p.Contains(dst) {
+	name = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	if name == "" {
+		return false
+	}
+	if _, ok := rs.domainFullSet[name]; ok {
+		return true
+	}
+	if len(rs.domainSuffixSet) > 0 {
+		cur := name
+		for {
+			if _, ok := rs.domainSuffixSet[cur]; ok {
+				return true
+			}
+			idx := strings.IndexByte(cur, '.')
+			if idx < 0 {
+				break
+			}
+			cur = cur[idx+1:]
+		}
+	}
+	for _, re := range rs.domainRegex {
+		if re.MatchString(name) {
 			return true
 		}
 	}
 	return false
+}
+
+// MatchCIDR performs an ultra-fast BART longest-prefix lookup (~15ns).
+func (rs *RuleSet) MatchCIDR(dst netip.Addr) bool {
+	if rs == nil || rs.cidrTable == nil || !dst.IsValid() {
+		return false
+	}
+	_, ok := rs.cidrTable.Lookup(dst.Unmap())
+	return ok
 }
 
 func (rs *RuleSet) DNSServers() []netip.AddrPort {
@@ -136,7 +196,11 @@ func normalizePath(p string) string {
 
 func parseRules(content string, logf logger.Logf) *RuleSet {
 	rs := &RuleSet{
-		processNames: make(map[string]struct{}),
+		processNames:    make(map[string]struct{}),
+		domainFullSet:   make(map[string]struct{}),
+		domainSuffixSet: make(map[string]struct{}),
+		cidrTable:       new(bart.Table[struct{}]),
+		watchedFiles:    make(map[string]fileStamp),
 	}
 	sc := bufio.NewScanner(strings.NewReader(content))
 	for sc.Scan() {
@@ -159,7 +223,7 @@ func parseRules(content string, logf logger.Logf) *RuleSet {
 		if val == "" {
 			continue
 		}
-		// Strip optional trailing ",DIRECT" if user copies directly from Clash/mihomo rules.
+		// Strip optional trailing ",DIRECT" if copied from Clash/mihomo rules.
 		if v, _, hasExtra := strings.Cut(val, ","); hasExtra {
 			val = strings.TrimSpace(v)
 		}
@@ -175,18 +239,28 @@ func parseRules(content string, logf logger.Logf) *RuleSet {
 				continue
 			}
 			rs.processRegex = append(rs.processRegex, re)
+		case "DOMAIN":
+			dom := strings.ToLower(strings.TrimSuffix(val, "."))
+			if dom != "" {
+				rs.domainFullSet[dom] = struct{}{}
+			}
 		case "DOMAIN-SUFFIX":
 			suf := strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(val, "."), "."))
 			if suf != "" {
-				rs.domainSuffixes = append(rs.domainSuffixes, suf)
+				rs.domainSuffixSet[suf] = struct{}{}
 			}
+		case "DOMAIN-FILE":
+			rs.loadDomainFile(val, logf)
 		case "CIDR", "IP-CIDR", "IP-CIDR6":
 			pfx, err := netip.ParsePrefix(val)
 			if err != nil {
 				logf("bypass: invalid CIDR %q: %v", val, err)
 				continue
 			}
-			rs.cidrs = append(rs.cidrs, pfx)
+			rs.cidrTable.Insert(pfx.Masked(), struct{}{})
+			rs.cidrCount++
+		case "CIDR-FILE":
+			rs.loadCIDRFile(val, logf)
 		case "DNS":
 			ap, err := netip.ParseAddrPort(val)
 			if err != nil {
@@ -203,14 +277,108 @@ func parseRules(content string, logf logger.Logf) *RuleSet {
 	return rs
 }
 
+func (rs *RuleSet) loadCIDRFile(path string, logf logger.Logf) {
+	rs.watchedFiles[path] = statStamp(path)
+	f, err := os.Open(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logf("bypass: open CIDR-FILE %q: %v", path, err)
+		}
+		return
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if idx := strings.IndexAny(line, " \t#"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		// Allow Clash-style "IP-CIDR,1.0.1.0/24" lines as well as bare CIDRs.
+		if strings.HasPrefix(strings.ToUpper(line), "IP-CIDR") {
+			if _, rest, ok := strings.Cut(line, ","); ok {
+				line = strings.TrimSpace(rest)
+				if c, _, ok2 := strings.Cut(line, ","); ok2 {
+					line = strings.TrimSpace(c)
+				}
+			}
+		}
+		pfx, err := netip.ParsePrefix(line)
+		if err != nil {
+			continue
+		}
+		rs.cidrTable.Insert(pfx.Masked(), struct{}{})
+		rs.cidrCount++
+	}
+}
+
+func (rs *RuleSet) loadDomainFile(path string, logf logger.Logf) {
+	rs.watchedFiles[path] = statStamp(path)
+	f, err := os.Open(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logf("bypass: open DOMAIN-FILE %q: %v", path, err)
+		}
+		return
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if idx := strings.Index(line, "#"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+			if line == "" {
+				continue
+			}
+		}
+		// Strip optional v2ray attribute tags like "@cn"
+		if idx := strings.Index(line, " @"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		switch {
+		case strings.HasPrefix(line, "full:"):
+			dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(line[len("full:"):]), "."))
+			if dom != "" {
+				rs.domainFullSet[dom] = struct{}{}
+			}
+		case strings.HasPrefix(line, "domain:"):
+			suf := strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(line[len("domain:"):]), "."), "."))
+			if suf != "" {
+				rs.domainSuffixSet[suf] = struct{}{}
+			}
+		case strings.HasPrefix(line, "regexp:"):
+			expr := strings.TrimSpace(line[len("regexp:"):])
+			if re, err := regexp.Compile("(?i)" + expr); err == nil {
+				rs.domainRegex = append(rs.domainRegex, re)
+			}
+		case strings.HasPrefix(line, "keyword:"):
+			// Skip rare keyword rules to avoid linear scans on hot DNS path.
+			continue
+		default:
+			suf := strings.TrimPrefix(line, "+.")
+			suf = strings.TrimPrefix(suf, "*.")
+			suf = strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(suf), "."), "."))
+			if suf != "" {
+				rs.domainSuffixSet[suf] = struct{}{}
+			}
+		}
+	}
+}
+
 type ruleManager struct {
 	logf     logger.Logf
 	filePath string
 
-	mu      sync.RWMutex
-	rules   *RuleSet
-	modTime time.Time
-	size    int64
+	mu        sync.RWMutex
+	rules     *RuleSet
+	mainStamp fileStamp
 }
 
 func newRuleManager(logf logger.Logf) *ruleManager {
@@ -242,38 +410,52 @@ func (rm *ruleManager) ensureDefaultFile() {
 	rm.logf("bypass: created default rules file at %s", rm.filePath)
 }
 
-func (rm *ruleManager) reload() (changed bool) {
-	fi, err := os.Stat(rm.filePath)
-	if err != nil {
-		rm.mu.Lock()
-		if rm.rules == nil {
-			rm.rules = parseRules(defaultRulesContent, rm.logf)
-			changed = true
-		}
-		rm.mu.Unlock()
-		return changed
-	}
-
+func (rm *ruleManager) needsReload(curMain fileStamp) bool {
 	rm.mu.RLock()
-	same := rm.rules != nil && fi.ModTime().Equal(rm.modTime) && fi.Size() == rm.size
-	rm.mu.RUnlock()
-	if same {
+	defer rm.mu.RUnlock()
+	if rm.rules == nil {
+		return true
+	}
+	if curMain != rm.mainStamp {
+		return true
+	}
+	for p, old := range rm.rules.watchedFiles {
+		if statStamp(p) != old {
+			return true
+		}
+	}
+	return false
+}
+
+func (rm *ruleManager) reload() (changed bool) {
+	curMain := statStamp(rm.filePath)
+	if !rm.needsReload(curMain) {
 		return false
 	}
 
-	data, err := os.ReadFile(rm.filePath)
-	if err != nil {
-		rm.logf("bypass: read rules %q: %v", rm.filePath, err)
-		return false
+	var content string
+	if curMain.exists {
+		data, err := os.ReadFile(rm.filePath)
+		if err != nil {
+			rm.logf("bypass: read rules %q: %v", rm.filePath, err)
+			return false
+		}
+		content = string(data)
+	} else {
+		content = defaultRulesContent
 	}
-	rs := parseRules(string(data), rm.logf)
+
+	t0 := time.Now()
+	rs := parseRules(content, rm.logf)
 	rm.mu.Lock()
 	rm.rules = rs
-	rm.modTime = fi.ModTime()
-	rm.size = fi.Size()
+	rm.mainStamp = curMain
 	rm.mu.Unlock()
-	rm.logf("bypass: loaded rules from %s (names=%d, paths=%d, regex=%d, domains=%d, cidrs=%d, dns=%d)",
-		rm.filePath, len(rs.processNames), len(rs.processPathPrefix), len(rs.processRegex), len(rs.domainSuffixes), len(rs.cidrs), len(rs.DNSServers()))
+	rm.logf("bypass: loaded rules from %s in %v (names=%d, paths=%d, domainFull=%d, domainSuffix=%d, domainRegex=%d, cidrs=%d, dns=%d)",
+		rm.filePath, time.Since(t0).Round(time.Millisecond),
+		len(rs.processNames), len(rs.processPathPrefix),
+		len(rs.domainFullSet), len(rs.domainSuffixSet), len(rs.domainRegex),
+		rs.cidrCount, len(rs.DNSServers()))
 	return true
 }
 

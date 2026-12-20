@@ -219,6 +219,8 @@ func (r *Router) handleTCP(p *packet.Parsed, rs *RuleSet, magicDNS bool) filter.
 		return filter.Accept
 	}
 
+	// Fast path: destination CIDR match (e.g. China mainland IP or LAN subnet)
+	// avoids Windows process table lookup altogether.
 	bypass := !magicDNS && rs.MatchCIDR(p.Dst.Addr())
 	var matchedProc string
 	if !bypass {
@@ -232,7 +234,11 @@ func (r *Router) handleTCP(p *packet.Parsed, rs *RuleSet, magicDNS bool) filter.
 	ttl := 30 * time.Second
 	if bypass {
 		ttl = 5 * time.Minute
-		r.logf("bypass: TCP %s -> %s (%s)", p.Src, p.Dst, matchedProc)
+		if matchedProc != "" {
+			r.logf("bypass: TCP %s -> %s (proc=%s)", p.Src, p.Dst, matchedProc)
+		} else {
+			r.logf("[v1] bypass: TCP %s -> %s (cidr)", p.Src, p.Dst)
+		}
 	}
 	r.tcpMu.Lock()
 	r.tcpFlows[key] = flowDecision{bypass: bypass, expiresAt: now.Add(ttl)}
